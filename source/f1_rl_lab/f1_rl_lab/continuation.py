@@ -317,6 +317,59 @@ def restore_adaptive_lr(runner, parent):
             "restored_optimizer_steps":steps,"restored_iteration":runner.current_learning_iteration}
 
 
+def install_lr_cap(runner, spec, restored_actual):
+    """Cap the restored adaptive learning rate; the only r48 training variable."""
+    import json as _json
+    if set(spec) - {"from", "to", "source"} or not {"from", "to"} <= set(spec):
+        raise ValueError("Unregistered learning-rate cap fields")
+    frm, cap = float(spec["from"]), float(spec["to"])
+    if (not (math.isfinite(frm) and math.isfinite(cap)) or frm <= 0 or cap <= 0
+            or abs(frm - float(restored_actual)) > 1e-15
+            or abs(cap - frm / 2.0) > 1e-15):
+        raise ValueError("Learning-rate cap must be half of the actually restored rate")
+    groups = runner.alg.optimizer.param_groups
+    if hasattr(runner.alg, "learning_rate") and float(runner.alg.learning_rate) != frm:
+        raise ValueError("PPO learning rate differs from the restored optimizer rate")
+
+    def clamp():
+        for g in groups:
+            g["lr"] = min(float(g["lr"]), cap)
+        if hasattr(runner.alg, "learning_rate"):
+            runner.alg.learning_rate = min(float(runner.alg.learning_rate), cap)
+
+    clamp()
+    original_update = runner.alg.update
+    original_step = runner.alg.optimizer.step
+
+    def capped_update(*args, **kwargs):
+        clamp()
+        out = original_update(*args, **kwargs)
+        clamp()
+        kl = None
+        if isinstance(out, dict):
+            for key in ("KL", "kl"):
+                if key in out:
+                    try: kl = float(out[key])
+                    except Exception: kl = None
+                    break
+        print("[F1_LR_CAP]", _json.dumps({
+            "iteration": getattr(runner, "current_learning_iteration", None),
+            "optimizer_lrs": [float(g["lr"]) for g in groups],
+            "ppo_learning_rate": float(getattr(runner.alg, "learning_rate", cap)),
+            "cap": cap, "kl": kl}), flush=True)
+        return out
+
+    def capped_step(*args, **kwargs):
+        clamp()
+        return original_step(*args, **kwargs)
+
+    runner.alg.update = capped_update
+    runner.alg.optimizer.step = capped_step
+    return {"restored_adaptive_learning_rate": frm, "cap": cap,
+            "optimizer_lrs_after": [float(g["lr"]) for g in groups],
+            "source": spec.get("source")}
+
+
 def optimizer_steps(state):
     return sorted({int(float(v["step"])) for v in state["state"].values() if "step" in v})
 

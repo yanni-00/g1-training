@@ -137,3 +137,39 @@ class CommandCycleTests(unittest.TestCase):
         with self.assertRaises(ValueError): module.apply_delta(copy.deepcopy(env),bad)
         wrong=copy.deepcopy(delta); wrong["command_cycle_override"]["from"]=12.
         with self.assertRaises(ValueError): module.apply_delta(copy.deepcopy(env),wrong)
+
+
+class LrCapTests(unittest.TestCase):
+    def test_cap_is_half_of_restored_rate_and_reapplied_to_adaptive_schedule(self):
+        stepped = []
+
+        class FakeOptimizer:
+            def __init__(self):
+                self.param_groups = [{"lr": 0.4}]
+
+            def step(self):
+                stepped.append(self.param_groups[0]["lr"])
+
+        class FakeAlg:
+            def __init__(self):
+                self.optimizer = FakeOptimizer()
+                self.learning_rate = 0.4
+
+            def update(self):
+                # An adaptive scheduler raising the rate must be clamped again.
+                self.learning_rate = 0.3
+                self.optimizer.param_groups[0]["lr"] = 0.3
+                return {"KL": 0.0123}
+
+        runner = NS(alg=FakeAlg(), current_learning_iteration=5)
+        audit = module.install_lr_cap(runner, {"from": 0.4, "to": 0.2, "source": "test"}, 0.4)
+        self.assertEqual(runner.alg.optimizer.param_groups[0]["lr"], 0.2)
+        self.assertEqual(runner.alg.learning_rate, 0.2)
+        runner.alg.update()
+        self.assertEqual(runner.alg.optimizer.param_groups[0]["lr"], 0.2)
+        runner.alg.optimizer.step()
+        self.assertEqual(stepped[-1], 0.2)
+        self.assertEqual(audit["cap"], 0.2)
+        for spec in ({"from": 0.3, "to": 0.15}, {"from": 0.4, "to": 0.3}, {"from": 0.4, "to": -0.2}):
+            with self.assertRaises(ValueError):
+                module.install_lr_cap(NS(alg=FakeAlg(), current_learning_iteration=5), spec, 0.4)

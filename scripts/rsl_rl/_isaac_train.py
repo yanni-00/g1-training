@@ -269,6 +269,11 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         runner.load(resume_path)
         from f1_rl_lab.continuation import restore_adaptive_lr
         continuation.update(restore_adaptive_lr(runner, request["resume"]))
+        if delta.get("lr_cap"):
+            from f1_rl_lab.continuation import install_lr_cap
+            continuation["lr_cap"] = install_lr_cap(
+                runner, delta["lr_cap"], continuation["restored_adaptive_learning_rate"])
+            print("[F1_LR_CAP_INSTALL]", continuation["lr_cap"], flush=True)
         print("[F1_RESUME]", continuation, flush=True)
     if delta.get("forward_exposure"):
         command_term = env.unwrapped.command_manager.get_term("base_velocity")

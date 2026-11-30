@@ -1,5 +1,5 @@
 {
-  "format": "f1_yaw_turn_window_contact_tilt_stop_subgroup_v18",
+  "format": "f1_yaw_turn_window_contact_tilt_stop_subgroup_lrcap_v19",
   "reward_override": {
     "gait": {
       "from": 0.5,
@@ -22,8 +22,8 @@
     ]
   },
   "command_provenance": "Exact saved12700 command ranges. Two of ten environment-index groups use the matched yaw audit vx and yaw magnitude. Both begin straight, then group 0 receives positive yaw and group 1 negative yaw. Original standing selection takes priority and the other groups retain the native sampler. Stop subgroup uses the same vx and yaw magnitude; it is a pre-registered r47 sampling addition, not a reward change.",
-  "hypothesis": "r41 walks, sustains signed turns and follows routes; r46 showed zero-weight continuation keeps turning/route but loses speed tracking and does not quiet the stop. Add ONE variable: a walk-turn-stop subgroup inside the signed-turn sampler so the same episode experiences walking, command zero and an 8 s standing hold. Goal: quieter stop without losing r41 turn, speed or route; no new reward terms.",
-  "side_effects": "Group env_id%10==2 becomes the stop subgroup (20 s cycle), split by env_id//10%3 into straight-then-stop, left-then-stop and right-then-stop; it walks 5 s, turns or walks 5 s, then holds zero for 10 s. Ordinary groups 3-9 keep the 10 s resample; left/right groups keep 20 s and 13 s turns. Original standing mask is retained. A complete stop event is 8 s of continuous zero command; reset/fall transitions are not counted as complete. Stop exposure can trade some speed tracking; protect signed turns, right half-window increment, route correction, foot tilt and no-fall.",
+  "hypothesis": "r47 walk-turn-stop sampling quieted the stop (ankle RMS 4.0/18.9 on straight) but the 1000-update continuation walked/turned unstably and lost speed. Single r48 variable: cap the actual restored adaptive learning rate at half, keep r47 sampling, run only 202 PPO updates; deliver +102 and +202 weights and evaluate both on the frozen four protocols.",
+  "side_effects": "Half-rate updates reduce step size and may not reach the stop benefit within 202 updates; adaptive KL scheduling may still raise the rate between updates, so the cap is re-applied before every optimizer step and after every update. No reward, sampling, action or physics change beyond the LR cap.",
   "parent_reward_weights": {
     "track_lin_vel_xy": 1.0,
     "track_ang_vel_z": 0.5,
@@ -90,5 +90,10 @@
     "turn_s": 5.0,
     "stop_s": 10.0,
     "hold_s": 8.0
+  },
+  "lr_cap": {
+    "from": 0.00038443359375000017,
+    "to": 0.00019221679687500009,
+    "source": "Single r48 variable: cap the restored adaptive learning rate at half; applied to the first update, every optimizer step, and after each adaptive schedule update."
   }
 }
