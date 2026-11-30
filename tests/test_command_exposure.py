@@ -323,5 +323,66 @@ class OrdinaryResampleTests(ForwardExposureTests):
         self.assertEqual(term._turn_to_stop, 4)
 
 
+class BigNativeCycleFixture(NativeCycleFixture):
+    num_envs = 30
+
+
+class StopSubgroupTests(ForwardExposureTests):
+    @staticmethod
+    def exposure():
+        return {"vx": .5, "group_modulus": 10, "ordinary_resample_s": 10.,
+                "signed_turn": {"straight_s": 5., "yaw_rate": .1, "turn_s": 13.},
+                "stop_subgroup": {"group": 2, "submodulus": 3, "straight_s": 5.,
+                                  "turn_s": 5., "stop_s": 10., "hold_s": 8.}}
+
+    @staticmethod
+    def term():
+        module = load_module(BigNativeCycleFixture)
+        cfg = SimpleNamespace(class_type=BigNativeCycleFixture, heading_command=False,
+                              resampling_time_range=(20., 20.),
+                              ranges=SimpleNamespace(lin_vel_x=(-.5, 1.), ang_vel_z=(-.1, .1)))
+        module.install_forward_exposure(cfg, StopSubgroupTests.exposure())
+        term = cfg.class_type(cfg, None)
+        term._env = SimpleNamespace(step_dt=.02, episode_length_buf=torch.full((30,), 10, dtype=torch.long))
+        term.reset(torch.arange(30))
+        return module, term
+
+    def test_schedule_phases_and_events(self):
+        _, term = self.term()
+        self.assertEqual([int(term._stop[i]) for i in (2, 12, 22)], [1, 1, 1])
+        self.assertEqual([int(term._stop_sub[i]) for i in (2, 12, 22)], [0, 1, 2])
+        self.assertAlmostEqual(float(term.time_left[2]), 20.0, places=6)
+        term.time_left[:] = 16.0  # t=4 s: straight walking
+        term._update_command()
+        torch.testing.assert_close(term.command[2], torch.tensor([.5, 0., 0.]))
+        torch.testing.assert_close(term.command[12], torch.tensor([.5, 0., 0.]))
+        term.time_left[:] = 14.0  # t=6 s: 5 s turn window
+        term._update_command()
+        torch.testing.assert_close(term.command[2], torch.tensor([.5, 0., 0.]))
+        torch.testing.assert_close(term.command[12], torch.tensor([.5, 0., .1]))
+        torch.testing.assert_close(term.command[22], torch.tensor([.5, 0., -.1]))
+        term.time_left[:] = 9.98  # t=10.02 s: zero hold begins
+        term._update_command()
+        for env in (2, 12, 22):
+            torch.testing.assert_close(term.command[env], torch.zeros(3))
+        self.assertTrue(all(v > 0 for v in term._stop_counts["trigger"]))
+        term.time_left[:] = 1.98  # t=18.02 s: 8 s hold complete
+        term._update_command()
+        self.assertTrue(all(v > 0 for v in term._stop_counts["complete"]))
+        self.assertEqual(term._stop_counts["early"], [0, 0, 0])
+        term._resample_command(torch.tensor([2]))
+        self.assertFalse(bool(term._stop_triggered[2]))
+        self.assertFalse(bool(term._stop_completed[2]))
+
+    def test_pre_ppo_cycle_audit_covers_stop_subgroup(self):
+        module, term = self.term()
+        report = module.audit_command_cycle(term, 0.02, seconds=21.0)
+        self.assertTrue(report["ok"], report)
+        self.assertTrue(report["stop_ok"], report)
+        self.assertTrue(report["stop_resample_ok"] and report["stop_schedule_ok"]
+                        and report["stop_complete_ok"])
+        self.assertEqual(len(report["stop_counts"]["complete"]), 3)
+
+
 if __name__ == "__main__":
     unittest.main()

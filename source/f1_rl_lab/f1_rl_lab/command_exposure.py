@@ -70,6 +70,19 @@ class SignedTurnVelocityCommand(UniformVelocityCommand):
             self._turn_time_left = cfg.resampling_time_range[0] - exposure["signed_turn"]["straight_s"]
         self._ordinary = ~(self._left | self._right)
         self._ordinary_resample_s = exposure.get("ordinary_resample_s")
+        stop = exposure.get("stop_subgroup")
+        if stop is not None:
+            self._stop = groups == int(stop["group"])
+            ids = torch.arange(self.num_envs, device=self.device, dtype=torch.long)
+            self._stop_sub = (ids // int(exposure["group_modulus"])) % int(stop["submodulus"])
+            self._stop_spec = {k: float(stop[k]) for k in ("straight_s", "turn_s", "stop_s", "hold_s")}
+            self._stop_counts = {"trigger": [0, 0, 0], "complete": [0, 0, 0], "early": [0, 0, 0]}
+        else:
+            self._stop = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+            self._stop_sub = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
+            self._stop_counts = None
+        self._stop_triggered = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        self._stop_completed = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         self._prev_cmd = self.command.clone()
         self._walk_to_stop = 0
         self._turn_to_stop = 0
@@ -81,9 +94,21 @@ class SignedTurnVelocityCommand(UniformVelocityCommand):
         targeted = ids[(self._left[ids] | self._right[ids]) & ~self.is_standing_env[ids]]
         self.vel_command_b[targeted, 0] = self.cfg.forward_exposure["vx"]
         self.vel_command_b[targeted, 1:] = 0
+        stop_ids = ids[self._stop[ids] & ~self.is_standing_env[ids]]
+        if stop_ids.numel():
+            self.vel_command_b[stop_ids, 0] = self.cfg.forward_exposure["vx"]
+            self.vel_command_b[stop_ids, 1:] = 0
+        stop_reset = ids[self._stop[ids]]
+        if stop_reset.numel() and self._stop_counts is not None:
+            early = self._stop_triggered[stop_reset] & ~self._stop_completed[stop_reset]
+            for sub in range(3):
+                self._stop_counts["early"][sub] += int(
+                    (early & (self._stop_sub[stop_reset] == sub)).sum().item())
+            self._stop_triggered[stop_reset] = False
+            self._stop_completed[stop_reset] = False
         # Single native countdown: CommandTerm._resample already wrote cfg.resampling_time_range
-        # into time_left before this call, so override per group here (ordinary 10 s, turn 20 s).
-        ordinary_ids = ids[self._ordinary[ids]]
+        # into time_left before this call, so override per group here (ordinary 10 s, turn/stop 20 s).
+        ordinary_ids = ids[self._ordinary[ids] & ~self._stop[ids]]
         turn_ids = ids[self._left[ids] | self._right[ids]]
         if self._ordinary_resample_s and ordinary_ids.numel():
             self.time_left[ordinary_ids] = float(self._ordinary_resample_s)
@@ -101,11 +126,42 @@ class SignedTurnVelocityCommand(UniformVelocityCommand):
         yaw_rate = self.cfg.forward_exposure["signed_turn"]["yaw_rate"]
         self.vel_command_b[left, 2] = yaw_rate
         self.vel_command_b[right, 2] = -yaw_rate
-        current = self.command
-        valid = torch.ones_like(previous[:, 0], dtype=torch.bool)
+        valid = torch.ones_like(self.command[:, 0], dtype=torch.bool)
         episode = getattr(getattr(self, "_env", None), "episode_length_buf", None)
         if episode is not None:
             valid = episode > 1
+        if self._stop.any():
+            spec = self._stop_spec
+            period = float(self.cfg.resampling_time_range[1])
+            stop_moving = self._stop & ~self.is_standing_env
+            walk = stop_moving & (self.time_left > period - spec["straight_s"])
+            turn = (stop_moving & (self.time_left <= period - spec["straight_s"])
+                    & (self.time_left > spec["stop_s"]))
+            hold = stop_moving & (self.time_left <= spec["stop_s"])
+            vx = self.cfg.forward_exposure["vx"]
+            self.vel_command_b[walk, 0] = vx
+            self.vel_command_b[walk, 1:] = 0
+            self.vel_command_b[turn, 0] = vx
+            self.vel_command_b[turn, 1] = 0
+            self.vel_command_b[turn, 2] = 0
+            self.vel_command_b[turn & (self._stop_sub == 1), 2] = yaw_rate
+            self.vel_command_b[turn & (self._stop_sub == 2), 2] = -yaw_rate
+            self.vel_command_b[hold] = 0
+            triggered_now = (hold & (previous.abs().sum(dim=1) > 1e-6)
+                             & (self.command.abs().sum(dim=1) <= 1e-6)
+                             & valid & ~self._stop_triggered)
+            self._stop_triggered |= triggered_now
+            for sub in range(3):
+                self._stop_counts["trigger"][sub] += int(
+                    (triggered_now & (self._stop_sub == sub)).sum().item())
+            completed_now = (hold & self._stop_triggered & ~self._stop_completed
+                             & (self.time_left <= spec["stop_s"] - spec["hold_s"])
+                             & (self.command.abs().sum(dim=1) <= 1e-6))
+            self._stop_completed |= completed_now
+            for sub in range(3):
+                self._stop_counts["complete"][sub] += int(
+                    (completed_now & (self._stop_sub == sub)).sum().item())
+        current = self.command
         stopped = (previous.abs().sum(dim=1) > 1e-6) & (current.abs().sum(dim=1) <= 1e-6) & valid
         self._walk_to_stop += int(stopped.sum().item())
         self._turn_to_stop += int((stopped & (self._left | self._right)).sum().item())
@@ -128,6 +184,23 @@ class SignedTurnVelocityCommand(UniformVelocityCommand):
             raise ValueError("Native commands do not match the signed turn schedule")
         if after_step and not torch.all(command[~moving] == 0):
             raise ValueError("A native standing command is nonzero after command update")
+        stop_moving = self._stop & moving
+        if self._stop.any():
+            spec = self._stop_spec
+            period = float(self.cfg.resampling_time_range[1])
+            walk = stop_moving & (self.time_left > period - spec["straight_s"])
+            turn = (stop_moving & (self.time_left <= period - spec["straight_s"])
+                    & (self.time_left > spec["stop_s"]))
+            hold = stop_moving & (self.time_left <= spec["stop_s"])
+            if not (torch.all(command[walk, 0] == exposure["vx"])
+                    and torch.all(command[walk, 1:] == 0)
+                    and torch.all(command[turn, 0] == exposure["vx"])
+                    and torch.all(command[turn, 1] == 0)
+                    and torch.all(command[turn & (self._stop_sub == 0), 2] == 0)
+                    and torch.all(command[turn & (self._stop_sub == 1), 2] == yaw_rate)
+                    and torch.all(command[turn & (self._stop_sub == 2), 2] == -yaw_rate)
+                    and torch.all(command[hold] == 0)):
+                raise ValueError("Stop-subgroup commands do not match the walk-turn-stop schedule")
         counts = {
             "environments": self.num_envs,
             "standing": int((~moving).sum().item()),
@@ -141,6 +214,11 @@ class SignedTurnVelocityCommand(UniformVelocityCommand):
             "walk_to_stop_unreset": int(self._walk_to_stop),
             "turn_to_stop_unreset": int(self._turn_to_stop),
         }
+        if self._stop_counts is not None:
+            counts["stop_group_moving"] = int(stop_moving.sum().item())
+            counts["stop_walk_active"] = int((stop_moving & (self.time_left > float(self.cfg.resampling_time_range[1]) - self._stop_spec["straight_s"])).sum().item())
+            counts["stop_hold_active"] = int((stop_moving & (self.time_left <= self._stop_spec["stop_s"])).sum().item())
+            counts["stop_counts"] = {k: list(v) for k, v in self._stop_counts.items()}
         if not after_step and (not counts["left_group_moving"] or not counts["right_group_moving"]):
             raise ValueError("Native command snapshot lacks a signed turn group")
         return counts
@@ -206,7 +284,7 @@ class WalkingRouteVelocityCommand(ForwardExposureVelocityCommand):
 
 def install_forward_exposure(cfg, exposure):
     required = {"vx", "group_modulus"}
-    allowed = required | {"route_stop", "signed_turn", "ordinary_resample_s"}
+    allowed = required | {"route_stop", "signed_turn", "ordinary_resample_s", "stop_subgroup"}
     if not required <= set(exposure) or set(exposure) - allowed:
         raise ValueError("Forward exposure requires its nominal speed and group modulus")
     vx, modulus = exposure["vx"], exposure["group_modulus"]
@@ -238,6 +316,17 @@ def install_forward_exposure(cfg, exposure):
         yaw_lo, yaw_hi = cfg.ranges.ang_vel_z
         if not (yaw_lo <= -turn["yaw_rate"] and turn["yaw_rate"] <= yaw_hi):
             raise ValueError("Signed turn yaw exceeds the restored command range")
+        stop = exposure.get("stop_subgroup")
+        if stop is not None:
+            if (set(stop) != {"group", "submodulus", "straight_s", "turn_s", "stop_s", "hold_s"}
+                    or type(stop["group"]) is not int or not 2 <= stop["group"] < modulus
+                    or type(stop["submodulus"]) is not int or stop["submodulus"] != 3
+                    or not all(isinstance(stop[k], (int, float)) and math.isfinite(stop[k])
+                               and stop[k] > 0 for k in ("straight_s", "turn_s", "stop_s", "hold_s"))
+                    or abs(float(stop["straight_s"]) + float(stop["turn_s"]) + float(stop["stop_s"])
+                           - period_hi) > 1e-9
+                    or float(stop["hold_s"]) >= float(stop["stop_s"])):
+                raise ValueError("Invalid walk-turn-stop subgroup schedule")
         cfg.class_type = SignedTurnVelocityCommand
     else:
         cfg.class_type = ForwardExposureVelocityCommand
@@ -265,6 +354,8 @@ def audit_command_cycle(term, step_dt, seconds=21.0, tol=0.04):
         return original(env_ids)
 
     turn_first = [None]
+    snapshots = {}
+    snapshot_targets = {"walk": 4.9, "turn": 6.0, "hold": 10.2, "hold_late": 18.2}
     term._resample_command = wrapped
     try:
         for i in range(steps):
@@ -275,6 +366,9 @@ def audit_command_cycle(term, step_dt, seconds=21.0, tol=0.04):
                            & (term.command[:, 2].abs() > 0))
                 if turning.any():
                     turn_first[0] = clock[0]
+            for tag, target in snapshot_targets.items():
+                if tag not in snapshots and clock[0] >= target:
+                    snapshots[tag] = (clock[0], term.command.clone())
     finally:
         term._resample_command = original
     # Restore a clean, deterministic command state so training diagnostics start from zero.
@@ -303,8 +397,9 @@ def audit_command_cycle(term, step_dt, seconds=21.0, tol=0.04):
 
     period = float(term.cfg.resampling_time_range[1])
     ordinary_s = float(term._ordinary_resample_s) if term._ordinary_resample_s else period
-    ordinary_times = per_env(term._ordinary)
+    ordinary_times = per_env(term._ordinary & ~term._stop)
     turn_times = per_env(term._left | term._right)
+    stop_times = per_env(term._stop)
     separate = abs(ordinary_s - period) > 1e-9
 
     def ordinary_ok(times):
@@ -329,6 +424,34 @@ def audit_command_cycle(term, step_dt, seconds=21.0, tol=0.04):
 
     turn_start = period - float(term._turn_time_left)
     turn_lead_ok = turn_first[0] is not None and abs(turn_first[0] - turn_start) <= dt * 1.5
+    stop_resample_ok = None
+    stop_schedule_ok = None
+    stop_complete_ok = None
+    stop_counts = None
+    if term._stop.any():
+        moving_stop = term._stop & moving
+        sub = term._stop_sub
+        vx = float(term.cfg.forward_exposure["vx"])
+        yaw = float(term.cfg.forward_exposure["signed_turn"]["yaw_rate"])
+        stop_resample_ok = bool(stop_times) and all(
+            len(near(ts, period)) == 1 and (not separate or len(near(ts, ordinary_s)) == 0)
+            for ts in stop_times.values())
+        walk_cmd = snapshots["walk"][1]
+        turn_cmd = snapshots["turn"][1]
+        hold_cmd = snapshots["hold"][1]
+        late_cmd = snapshots["hold_late"][1]
+        stop_schedule_ok = bool(
+            torch.all(walk_cmd[moving_stop, 0] == vx)
+            and torch.all(walk_cmd[moving_stop, 1:] == 0)
+            and torch.all(turn_cmd[moving_stop, 0] == vx)
+            and torch.all(turn_cmd[moving_stop, 1] == 0)
+            and torch.all(turn_cmd[moving_stop & (sub == 0), 2] == 0)
+            and torch.all(turn_cmd[moving_stop & (sub == 1), 2] == yaw)
+            and torch.all(turn_cmd[moving_stop & (sub == 2), 2] == -yaw)
+            and torch.all(hold_cmd[moving_stop] == 0)
+            and torch.all(late_cmd[moving_stop] == 0))
+        stop_counts = {k: list(v) for k, v in term._stop_counts.items()}
+        stop_complete_ok = all(v > 0 for v in stop_counts["complete"])
     report = {
         "step_dt": dt, "steps": steps, "period_s": period, "ordinary_s": ordinary_s,
         "turn_start_s": turn_start, "observed_turn_start_s": turn_first[0],
@@ -336,5 +459,11 @@ def audit_command_cycle(term, step_dt, seconds=21.0, tol=0.04):
         "ordinary_ok": ordinary_ok(ordinary_times), "turn_ok": turn_ok(turn_times),
         "turn_lead_ok": turn_lead_ok,
     }
-    report["ok"] = bool(report["ordinary_ok"] and report["turn_ok"] and report["turn_lead_ok"])
+    if term._stop.any():
+        report.update({"stop_envs": len(stop_times), "stop_resample_ok": stop_resample_ok,
+                       "stop_schedule_ok": stop_schedule_ok, "stop_complete_ok": stop_complete_ok,
+                       "stop_counts": stop_counts,
+                       "stop_ok": bool(stop_resample_ok and stop_schedule_ok and stop_complete_ok)})
+    report["ok"] = bool(report["ordinary_ok"] and report["turn_ok"] and report["turn_lead_ok"]
+                        and report.get("stop_ok", True))
     return report

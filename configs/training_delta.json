@@ -1,5 +1,5 @@
 {
-  "format": "f1_yaw_turn_window_contact_tilt_v17",
+  "format": "f1_yaw_turn_window_contact_tilt_stop_subgroup_v18",
   "reward_override": {
     "gait": {
       "from": 0.5,
@@ -21,9 +21,9 @@
       0.1
     ]
   },
-  "command_provenance": "Exact saved12700 command ranges. Two of ten environment-index groups use the matched yaw audit vx and yaw magnitude. Both begin straight, then group 0 receives positive yaw and group 1 negative yaw. Original standing selection takes priority and the other groups retain the native sampler.",
-  "hypothesis": "Zero-weight control: reuse r41 weights/Adam, r45 source/sampling/seed/budget, remove the zero-command ankle term entirely; tests whether continuation itself degrades r41 turn/route.",
-  "side_effects": "No new reward term; exactly r41 reward inventory with r45 sampling and yaw window. If turn/route degrade, cause is continuation process, not the ankle term.",
+  "command_provenance": "Exact saved12700 command ranges. Two of ten environment-index groups use the matched yaw audit vx and yaw magnitude. Both begin straight, then group 0 receives positive yaw and group 1 negative yaw. Original standing selection takes priority and the other groups retain the native sampler. Stop subgroup uses the same vx and yaw magnitude; it is a pre-registered r47 sampling addition, not a reward change.",
+  "hypothesis": "r41 walks, sustains signed turns and follows routes; r46 showed zero-weight continuation keeps turning/route but loses speed tracking and does not quiet the stop. Add ONE variable: a walk-turn-stop subgroup inside the signed-turn sampler so the same episode experiences walking, command zero and an 8 s standing hold. Goal: quieter stop without losing r41 turn, speed or route; no new reward terms.",
+  "side_effects": "Group env_id%10==2 becomes the stop subgroup (20 s cycle), split by env_id//10%3 into straight-then-stop, left-then-stop and right-then-stop; it walks 5 s, turns or walks 5 s, then holds zero for 10 s. Ordinary groups 3-9 keep the 10 s resample; left/right groups keep 20 s and 13 s turns. Original standing mask is retained. A complete stop event is 8 s of continuous zero command; reset/fall transitions are not counted as complete. Stop exposure can trade some speed tracking; protect signed turns, right half-window increment, route correction, foot tilt and no-fall.",
   "parent_reward_weights": {
     "track_lin_vel_xy": 1.0,
     "track_ang_vel_z": 0.5,
@@ -71,6 +71,14 @@
       "straight_s": 5.0,
       "yaw_rate": 0.1,
       "turn_s": 13.0
+    },
+    "stop_subgroup": {
+      "group": 2,
+      "submodulus": 3,
+      "straight_s": 5.0,
+      "turn_s": 5.0,
+      "stop_s": 10.0,
+      "hold_s": 8.0
     }
   },
   "yaw_window_override": {
