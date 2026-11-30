@@ -110,6 +110,35 @@ class ActionLimitTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Loaded-foot runtime_v6"):
             verify_runtime_action_contract(bad, self.contract, ROOT)
 
+    def test_runtime_v6_stop_subgroup_exposure_is_bound_to_delta(self):
+        from f1_rl_lab.contract import sha256
+        from f1_rl_lab.foot_posture import LOADED_LATERAL_TILT_FORMULAS
+        agg = "positive_world_fz_moving"
+        feet = ["left_ankle_roll", "right_ankle_roll"]
+        source = "source/f1_rl_lab/f1_rl_lab/command_exposure.py"
+        foot = "source/f1_rl_lab/f1_rl_lab/foot_posture.py"
+        delta = json.loads((ROOT / "configs/training_delta.json").read_text(encoding="utf-8"))
+
+        def runtime(stop_delta):
+            exposure = {**delta["forward_exposure"], "source_sha256": sha256(ROOT / source)}
+            if stop_delta is not None:
+                exposure["stop_subgroup"] = stop_delta
+            obj = {"contact_lateral_tilt": {"aggregation": agg, "formula": LOADED_LATERAL_TILT_FORMULAS[agg],
+                                            "function": "feet_loaded_lateral_tilt", "command_name": "base_velocity",
+                                            "asset_body_names": feet, "sensor_body_names": feet},
+                   "custom_reward_sources": {foot: sha256(ROOT / foot)},
+                   "command_sampling": {"forward_exposure": exposure}}
+            return {"format": "f1_fullbody_runtime_v6", "action_clip": None, "action_input_projection": None,
+                    "action_interface_sources": action_source_binding(ROOT, projection=True),
+                    "training_objective": obj}
+
+        verify_runtime_action_contract(runtime(delta["stop_subgroup"]), self.contract, ROOT)
+        bad = runtime(dict(delta["stop_subgroup"], hold_s=10.0))
+        with self.assertRaisesRegex(ValueError, "Walk-turn-stop subgroup"):
+            verify_runtime_action_contract(bad, self.contract, ROOT)
+        with self.assertRaisesRegex(ValueError, "registered state"):
+            verify_runtime_action_contract(runtime(None), self.contract, ROOT)
+
 
 if __name__ == "__main__":
     unittest.main()

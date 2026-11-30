@@ -77,7 +77,8 @@ def verify_runtime_action_contract(runtime, contract, root):
             keys = {"source_sha256", "vx", "group_modulus"}
             turn_keys = {"straight_s", "yaw_rate", "turn_s"}
             base_turn = {"straight_s", "yaw_rate"}
-            allowed = keys | {"route_stop", "signed_turn", "signed_turn_turn_window_s", "ordinary_resample_s"}
+            allowed = keys | {"route_stop", "signed_turn", "signed_turn_turn_window_s", "ordinary_resample_s",
+                              "stop_subgroup"}
             if (not isinstance(exposure, dict)
                     or not keys <= set(exposure) or set(exposure) - allowed
                     or exposure["source_sha256"] != sha256(Path(root) / source)):
@@ -89,12 +90,30 @@ def verify_runtime_action_contract(runtime, contract, root):
                 raise ValueError("Signed turn schedule fields differ from the registered set")
             if "signed_turn" in exposure:
                 delta = load_json(Path(root) / "configs/training_delta.json")
-                if {k: v for k, v in exposure.items() if k != "source_sha256"} != delta.get("forward_exposure"):
+                observed = {k: v for k, v in exposure.items()
+                            if k not in ("source_sha256", "stop_subgroup")}
+                if observed != delta.get("forward_exposure"):
                     raise ValueError("Signed turn command schedule differs from its training configuration")
                 if (set(exposure["signed_turn"]) == turn_keys
                         and (not isinstance(delta.get("forward_exposure", {}).get("signed_turn"), dict)
                              or delta["forward_exposure"]["signed_turn"].get("turn_s") != exposure["signed_turn"]["turn_s"])):
                     raise ValueError("Registered turn_s differs from the training configuration")
+                stop = exposure.get("stop_subgroup")
+                stop_delta = delta.get("stop_subgroup")
+                if (stop is None) != (stop_delta is None):
+                    raise ValueError("Walk-turn-stop subgroup registered state differs from its training configuration")
+                if stop is not None:
+                    period = (delta.get("command_cycle_override") or {}).get("resampling_time_s")
+                    if (stop != stop_delta
+                            or set(stop) != {"group", "submodulus", "straight_s", "turn_s", "stop_s", "hold_s"}
+                            or type(stop["group"]) is not int or not 2 <= stop["group"] < exposure["group_modulus"]
+                            or type(stop["submodulus"]) is not int or stop["submodulus"] != 3
+                            or not all(isinstance(stop[k], (int, float)) and float(stop[k]) > 0
+                                       for k in ("straight_s", "turn_s", "stop_s", "hold_s"))
+                            or float(stop["hold_s"]) >= float(stop["stop_s"])
+                            or (period is not None and abs(float(stop["straight_s"]) + float(stop["turn_s"])
+                                                           + float(stop["stop_s"]) - float(period)) > 1e-9)):
+                        raise ValueError("Walk-turn-stop subgroup differs from its training configuration")
         forward_gait = objective.get("forward_gait")
         if forward_gait is not None:
             from .forward_gait import ALTERNATING_ADAPTER, ALTERNATING_METHOD, METHOD, SOURCE_PATH, SPEED_MATCH_METHOD
