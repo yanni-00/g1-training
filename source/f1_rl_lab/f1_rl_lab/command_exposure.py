@@ -333,6 +333,27 @@ def install_forward_exposure(cfg, exposure):
     cfg.forward_exposure = dict(exposure)
 
 
+def install_stop_subgroup(cfg, stop):
+    """Register the walk-turn-stop subgroup on top of an identical parent exposure."""
+    vx = cfg.forward_exposure.get("vx")
+    modulus = cfg.forward_exposure.get("group_modulus")
+    period_lo, period_hi = cfg.resampling_time_range
+    if (set(stop) != {"group", "submodulus", "straight_s", "turn_s", "stop_s", "hold_s"}
+            or type(modulus) is not int
+            or type(stop["group"]) is not int or not 2 <= stop["group"] < modulus
+            or type(stop["submodulus"]) is not int or stop["submodulus"] != 3
+            or not all(isinstance(stop[k], (int, float)) and math.isfinite(stop[k])
+                       and stop[k] > 0 for k in ("straight_s", "turn_s", "stop_s", "hold_s"))
+            or abs(float(stop["straight_s"]) + float(stop["turn_s"]) + float(stop["stop_s"])
+                   - float(period_hi)) > 1e-9
+            or float(stop["hold_s"]) >= float(stop["stop_s"])
+            or "stop_subgroup" in cfg.forward_exposure):
+        raise ValueError("Invalid walk-turn-stop subgroup schedule")
+    cfg.forward_exposure["stop_subgroup"] = {k: (int(stop[k]) if k in ("group", "submodulus") else float(stop[k]))
+                                             for k in ("group", "submodulus", "straight_s", "turn_s", "stop_s", "hold_s")}
+    return {"from": None, "to": dict(cfg.forward_exposure["stop_subgroup"])}
+
+
 def audit_command_cycle(term, step_dt, seconds=21.0, tol=0.04):
     """Verify the real command term's native resampling cycle before PPO.
 

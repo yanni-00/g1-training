@@ -71,14 +71,6 @@
       "straight_s": 5.0,
       "yaw_rate": 0.1,
       "turn_s": 13.0
-    },
-    "stop_subgroup": {
-      "group": 2,
-      "submodulus": 3,
-      "straight_s": 5.0,
-      "turn_s": 5.0,
-      "stop_s": 10.0,
-      "hold_s": 8.0
     }
   },
   "yaw_window_override": {
@@ -90,5 +82,13 @@
   "command_cycle_override": {
     "resampling_time_s": 20.0,
     "from": 10.0
+  },
+  "stop_subgroup": {
+    "group": 2,
+    "submodulus": 3,
+    "straight_s": 5.0,
+    "turn_s": 5.0,
+    "stop_s": 10.0,
+    "hold_s": 8.0
   }
 }

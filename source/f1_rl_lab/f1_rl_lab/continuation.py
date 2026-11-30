@@ -237,6 +237,13 @@ def apply_delta(env_cfg, delta, *, initial_training=False):
             raise ValueError("Forward exposure retains the bilateral loaded-foot objective and original actions")
         install_forward_exposure(env_cfg.commands.base_velocity, forward_exposure)
         sampling_audit["forward_exposure"] = dict(forward_exposure)
+    stop_subgroup = delta.get("stop_subgroup")
+    if stop_subgroup is not None:
+        from f1_rl_lab.command_exposure import install_stop_subgroup
+        if forward_exposure is None or "stop_subgroup" in forward_exposure:
+            raise ValueError("Stop subgroup must be a separate sampling addition on an unchanged parent exposure")
+        sampling_audit["stop_subgroup"] = install_stop_subgroup(
+            env_cfg.commands.base_velocity, stop_subgroup)
     gait_method = delta.get("forward_gait")
     if gait_method is not None:
         from f1_rl_lab.forward_gait import ALTERNATING_METHOD, METHOD, SPEED_MATCH_METHOD, feet_gait_with_forward_progress

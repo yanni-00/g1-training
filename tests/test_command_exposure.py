@@ -335,6 +335,31 @@ class StopSubgroupTests(ForwardExposureTests):
                 "stop_subgroup": {"group": 2, "submodulus": 3, "straight_s": 5.,
                                   "turn_s": 5., "stop_s": 10., "hold_s": 8.}}
 
+    def test_install_stop_subgroup_on_unchanged_exposure(self):
+        module = load_module(BigNativeCycleFixture)
+        cfg = SimpleNamespace(class_type=BigNativeCycleFixture, heading_command=False,
+                              resampling_time_range=(20., 20.),
+                              ranges=SimpleNamespace(lin_vel_x=(-.5, 1.), ang_vel_z=(-.1, .1)))
+        exposure = {"vx": .5, "group_modulus": 10,
+                    "signed_turn": {"straight_s": 5., "yaw_rate": .1, "turn_s": 13.}}
+        module.install_forward_exposure(cfg, exposure)
+        self.assertNotIn("stop_subgroup", cfg.forward_exposure)
+        audit = module.install_stop_subgroup(cfg, StopSubgroupTests.exposure()["stop_subgroup"])
+        self.assertEqual(audit["to"]["group"], 2)
+        self.assertEqual(audit["to"]["stop_s"], 10.)
+        term = cfg.class_type(cfg, None)
+        term.reset(torch.arange(30))
+        self.assertTrue(bool(term._stop[2]) and bool(term._stop[12]) and bool(term._stop[22]))
+        with self.assertRaises(ValueError):
+            module.install_stop_subgroup(cfg, StopSubgroupTests.exposure()["stop_subgroup"])
+        bad = SimpleNamespace(class_type=BigNativeCycleFixture, heading_command=False,
+                              resampling_time_range=(20., 20.),
+                              ranges=SimpleNamespace(lin_vel_x=(-.5, 1.), ang_vel_z=(-.1, .1)))
+        module.install_forward_exposure(bad, exposure)
+        with self.assertRaises(ValueError):
+            module.install_stop_subgroup(bad, dict(StopSubgroupTests.exposure()["stop_subgroup"],
+                                                   hold_s=10.0))
+
     @staticmethod
     def term():
         module = load_module(BigNativeCycleFixture)
