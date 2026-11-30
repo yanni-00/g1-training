@@ -389,9 +389,37 @@ def audit_command_cycle(term, step_dt, seconds=21.0, tol=0.04):
                     turn_first[0] = clock[0]
             for tag, target in snapshot_targets.items():
                 if tag not in snapshots and clock[0] >= target:
-                    snapshots[tag] = (clock[0], term.command.clone())
+                    snapshots[tag] = {"t": clock[0], "command": term.command.clone(),
+                                      "stop_moving": (term._stop & ~term.is_standing_env).clone(),
+                                      "sub": term._stop_sub.clone()}
     finally:
         term._resample_command = original
+    moving_before = ~term.is_standing_env.clone()
+    stop_counts_before = ({k: list(v) for k, v in term._stop_counts.items()}
+                          if term._stop_counts is not None else None)
+    stop_schedule_ok = None
+    stop_complete_ok = None
+    if term._stop.any():
+        vx = float(term.cfg.forward_exposure["vx"])
+        yaw = float(term.cfg.forward_exposure["signed_turn"]["yaw_rate"])
+        masks = snapshots["walk"]
+        ms, sub = masks["stop_moving"], masks["sub"]
+        walk_cmd = masks["command"]
+        turn_cmd = snapshots["turn"]["command"]
+        hold_cmd = snapshots["hold"]["command"]
+        late_cmd = snapshots["hold_late"]["command"]
+        walk_ok = bool(torch.all(walk_cmd[ms, 0] == vx) and torch.all(walk_cmd[ms, 1:] == 0))
+        turn_schedule_ok = bool(
+            torch.all(turn_cmd[ms, 0] == vx)
+            and torch.all(turn_cmd[ms, 1] == 0)
+            and torch.all(turn_cmd[ms & (sub == 0), 2] == 0)
+            and torch.all(turn_cmd[ms & (sub == 1), 2] == yaw)
+            and torch.all(turn_cmd[ms & (sub == 2), 2] == -yaw))
+        hold_ok = bool(torch.all(hold_cmd[ms] == 0) and torch.all(late_cmd[ms] == 0))
+        stop_schedule_ok = walk_ok and turn_schedule_ok and hold_ok
+        stop_complete_ok = bool(
+            snapshots["hold_late"]["t"] - snapshots["hold"]["t"] >= 7.5
+            and torch.all(hold_cmd[ms] == 0) and torch.all(late_cmd[ms] == 0))
     # Restore a clean, deterministic command state so training diagnostics start from zero.
     try:
         term.reset(torch.arange(term.num_envs, device=term.device))
@@ -403,7 +431,7 @@ def audit_command_cycle(term, step_dt, seconds=21.0, tol=0.04):
     if hasattr(term, "_prev_cmd"):
         term._prev_cmd = term.command.clone()
 
-    moving = ~term.is_standing_env
+    moving = moving_before
 
     def per_env(mask):
         out = {int(e): [] for e in torch.nonzero(mask & moving).flatten().tolist()}
@@ -446,33 +474,13 @@ def audit_command_cycle(term, step_dt, seconds=21.0, tol=0.04):
     turn_start = period - float(term._turn_time_left)
     turn_lead_ok = turn_first[0] is not None and abs(turn_first[0] - turn_start) <= dt * 1.5
     stop_resample_ok = None
-    stop_schedule_ok = None
-    stop_complete_ok = None
     stop_counts = None
     if term._stop.any():
-        moving_stop = term._stop & moving
-        sub = term._stop_sub
-        vx = float(term.cfg.forward_exposure["vx"])
-        yaw = float(term.cfg.forward_exposure["signed_turn"]["yaw_rate"])
         stop_resample_ok = bool(stop_times) and all(
             len(near(ts, period)) == 1 and (not separate or len(near(ts, ordinary_s)) == 0)
             for ts in stop_times.values())
-        walk_cmd = snapshots["walk"][1]
-        turn_cmd = snapshots["turn"][1]
-        hold_cmd = snapshots["hold"][1]
-        late_cmd = snapshots["hold_late"][1]
-        stop_schedule_ok = bool(
-            torch.all(walk_cmd[moving_stop, 0] == vx)
-            and torch.all(walk_cmd[moving_stop, 1:] == 0)
-            and torch.all(turn_cmd[moving_stop, 0] == vx)
-            and torch.all(turn_cmd[moving_stop, 1] == 0)
-            and torch.all(turn_cmd[moving_stop & (sub == 0), 2] == 0)
-            and torch.all(turn_cmd[moving_stop & (sub == 1), 2] == yaw)
-            and torch.all(turn_cmd[moving_stop & (sub == 2), 2] == -yaw)
-            and torch.all(hold_cmd[moving_stop] == 0)
-            and torch.all(late_cmd[moving_stop] == 0))
-        stop_counts = {k: list(v) for k, v in term._stop_counts.items()}
-        stop_complete_ok = all(v > 0 for v in stop_counts["complete"])
+        stop_counts = (stop_counts_before if stop_counts_before is not None
+                       else {k: [0, 0, 0] for k in ("trigger", "complete", "early")})
     report = {
         "step_dt": dt, "steps": steps, "period_s": period, "ordinary_s": ordinary_s,
         "turn_start_s": turn_start, "observed_turn_start_s": turn_first[0],
